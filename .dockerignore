@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!sync/
+sync/__pycache__/

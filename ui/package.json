@@ -1,0 +1,28 @@
+{
+  "name": "weather-dashboard",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build:prod": "vite build --base=/weather/ --outDir dist && node check-build.mjs dist /weather/ && node i18n/check-locales.mjs",
+    "build:preprod": "vite build --base=/ --outDir dist-preprod && node check-build.mjs dist-preprod / && node i18n/check-locales.mjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@protomaps/basemaps": "^5.7.2",
+    "lucide-react": "^0.555.0",
+    "maplibre-gl": "^6.9.0",
+    "pmtiles": "^4.5.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "recharts": "^3.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  }
+}

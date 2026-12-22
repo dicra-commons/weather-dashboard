@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DiCRA Weather</title>
+    <link rel="icon" type="image/svg+xml" href="/dicra-small.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- defer: the page background paints without waiting for Tailwind. Both still run, in this order, before the app. -->
+    <script defer src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <script defer src="/tailwind-config.js"></script>
+    <style>
+      body {
+        background-color: #EDEDE9; /* Bone White */
+        color: #2A2A2A; /* Charcoal Ink */
+      }
+      /* Custom Scrollbar for sleek look */
+      ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #8A8173;
+        border-radius: 3px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: #6B705C;
+      }
+
+      /* Letter-spacing breaks the joined letters of Indian scripts (the top line of Devanagari, for one): only English
+         keeps the spaced-out labels. */
+      /* icons keep their size in a crowded row: long words in some languages squeezed them to nothing */
+      svg.lucide { flex-shrink: 0; }
+      html:not([lang="en"]) [class*="tracking-"] { letter-spacing: normal !important; }
+
+      /* Loading placeholders for the first load, in the shape of the cards. One light band runs across all of them. */
+      .skeleton {
+        background: #DDD9CF linear-gradient(90deg, rgba(255, 255, 255, 0) 0, rgba(255, 255, 255, .55) 50%, rgba(255, 255, 255, 0) 100%) no-repeat;
+        background-size: 420px 100%;
+        background-attachment: fixed;
+        animation: skeleton-shimmer 1.5s linear infinite;
+      }
+      @keyframes skeleton-shimmer { from { background-position: -420px 0; } to { background-position: calc(100vw + 420px) 0; } }
+      @media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } }
+
+      /* The map (components/MapBlock.tsx). Its pins: a drop pin with the station's name above, a dot with the place's
+         name below. MapLibre's buttons a little larger than its 29px, for a finger. */
+      .map-pin { display: flex; flex-direction: column; align-items: center; font-family: Inter, var(--script-font, sans-serif), sans-serif; }
+      .map-pin svg { display: block; filter: drop-shadow(0 2px 2px rgb(0 0 0 / .3)); }
+      .map-pin-name {
+        max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        padding: 2px 9px; border-radius: 999px; background: rgb(255 255 255 / .95); color: #2A2A2A;
+        font-size: 12px; font-weight: 600; line-height: 18px; box-shadow: 0 1px 4px rgb(0 0 0 / .22);
+      }
+      .map-pin-station .map-pin-name { margin-bottom: 4px; border: 1.5px solid #e07b39; }
+      .map-pin-place .map-pin-name { margin-top: 5px; border: 1.5px solid #4d7c2f; }
+      .map-pin-dot { position: relative; width: 18px; height: 18px; border-radius: 50%; background: #4d7c2f; border: 3px solid #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .35); }
+      .map-pin-dot::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 2px solid #4d7c2f; animation: map-pin-ring 2.4s ease-out infinite; }
+      @keyframes map-pin-ring { from { transform: scale(1); opacity: .7; } to { transform: scale(2.6); opacity: 0; } }
+      @media (prefers-reduced-motion: reduce) { .map-pin-dot::after { animation: none; opacity: 0; } }
+      .weather-map.maplibregl-map { font-family: inherit; }
+      .weather-map .maplibregl-ctrl-group { border-radius: 10px; overflow: hidden; }
+      .weather-map .maplibregl-ctrl-group:not(:empty) { box-shadow: 0 1px 5px rgb(0 0 0 / .22); }
+      .weather-map .maplibregl-ctrl-group button { width: 36px; height: 36px; }
+      /* keyboard focus in the page's own colour: the group clips MapLibre's outer glow, so the ring is drawn inside */
+      .weather-map .maplibregl-ctrl-group button:focus:focus-visible { box-shadow: inset 0 0 0 2px #6B705C; }
+      .weather-map .maplibregl-canvas:focus-visible { outline: 3px solid #6B705C; outline-offset: -3px; }
+    </style>
+</head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/index.tsx"></script>
+  </body>
+</html>

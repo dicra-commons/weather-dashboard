@@ -1,0 +1,11 @@
+.env
+ui/dist/
+ui/.env
+.idea/
+ui/node_modules/
+*.pyc
+station_data.csv.bak
+buid_ui.sh
+ui/dist-preprod/
+ui/public/data/
+__pycache__/

@@ -1,0 +1,448 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  DiCRA weather sync. Scheduled Fargate tasks fetch IMD data through the NAT gateway that holds the
+  IMD whitelisted address, archive the raw answers and keep the page's JSON private. A Lambda behind
+  CloudFront answers the weather page one station and one forecast city per place.
+
+Parameters:
+  ImageTag:
+    Type: String
+    Default: latest
+  ImdSecretArn:
+    Type: String
+    Default: arn:aws:secretsmanager:ap-south-1:123456789012:secret:dicra/weather/imd-AbCdEf
+    Description: Secret with IMD_API_KEY, IMD_EMAIL and IMD_PASSWORD
+  ClusterName:
+    Type: String
+    Default: dicra-cluster
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Default: subnet-0123456789abcdef0
+    Description: Private subnet routed through the NAT gateway with the IMD whitelisted address
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-0123456789abcdef0
+    Description: Outbound only
+  ProdBucket:
+    Type: String
+    Default: prod-dicra-org
+  ProdPrefix:
+    Type: String
+    Default: weather/data/
+  PreprodBucket:
+    Type: String
+    Default: weatherdicraorg
+  PreprodPrefix:
+    Type: String
+    Default: data/
+  ProdDistributionId:
+    Type: String
+    Default: EEXAMPLEPROD
+    Description: CloudFront distribution of dicra.nabard.org, allowed to call the lookup
+  PreprodDistributionId:
+    Type: String
+    Default: EEXAMPLEPREPROD
+    Description: CloudFront distribution of weather.dicra-pre-prod.dev2prod.co, allowed to call the lookup
+
+Resources:
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub dicra-weather-archive-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ArchiveBucket.Arn
+              - !Sub "${ArchiveBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: dicra-weather-sync
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"keep the last 10 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+          "action":{"type":"expire"}}]}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/dicra-weather-sync
+      RetentionInDays: 365
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-imd-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ImdSecretArn
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: publish-and-archive
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Only Sachet's public alerts go next to the page; IMD files stay in the archive bucket.
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${ProdBucket}/${ProdPrefix}alerts.json
+                  - !Sub arn:aws:s3:::${PreprodBucket}/${PreprodPrefix}alerts.json
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${ArchiveBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ArchiveBucket.Arn
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-weather-sync
+      Cpu: "256"
+      Memory: "512"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: sync
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${Repository}:${ImageTag}
+          Essential: true
+          Environment:
+            - Name: PUBLISH_TARGETS
+              Value: !Sub s3://${ProdBucket}/${ProdPrefix},s3://${PreprodBucket}/${PreprodPrefix}
+            - Name: ARCHIVE_BUCKET
+              Value: !Ref ArchiveBucket
+          Secrets:
+            - Name: IMD_API_KEY
+              ValueFrom: !Sub "${ImdSecretArn}:IMD_API_KEY::"
+            - Name: IMD_EMAIL
+              ValueFrom: !Sub "${ImdSecretArn}:IMD_EMAIL::"
+            - Name: IMD_PASSWORD
+              ValueFrom: !Sub "${ImdSecretArn}:IMD_PASSWORD::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: sync
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: run-weather-sync
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/dicra-weather-sync:*
+                Condition:
+                  ArnLike:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${ClusterName}
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt ExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+                Condition:
+                  StringLike:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+
+  # IMD's feed moves every 15 minutes and carries each reading 11 to 16 minutes after its time (measured on
+  # 2026-12-01 from the raw answers in the archive), so each run starts 20 minutes after a reading time.
+  ReadingsSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-weather-readings
+      Description: IMD station readings and Sachet alerts every 15 minutes, 20 minutes after each IMD reading time
+      ScheduleExpression: cron(5,20,35,50 * * * ? *)
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+          MaximumEventAgeInSeconds: 900
+        Input: !Sub |
+          {"Cluster": "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${ClusterName}",
+           "TaskDefinition": "${TaskDefinition}", "Count": 1, "LaunchType": "FARGATE", "PlatformVersion": "LATEST",
+           "NetworkConfiguration": {"AwsvpcConfiguration": {"Subnets": ["${SubnetId}"],
+             "SecurityGroups": ["${SecurityGroupId}"], "AssignPublicIp": "DISABLED"}},
+           "Overrides": {"ContainerOverrides": [{"Name": "sync", "Command": ["observations", "alerts"]}]}}
+
+  # IMD withdraws /cityforecastloc overnight (there at 23:55 IST, gone at 05:55 IST: it answers 400 "Invalid ID or No
+  # Data Avaiable") and issues the day's forecast during the morning: there by 11:55 IST (run logs of 2 and 3 December
+  # 2026). It then adds the seventh day city by city: 201 of 1,282 cities had six days at 11:55 IST on 2 December,
+  # 53 at 17:55 and 33 at 23:55. So the runs are hourly from 05:55 to 23:55 IST, and none in the small hours.
+  # The same runs fetch the five-day rainfall forecast and the warnings of each district. The image must know those
+  # two products before this schedule names them: an older image refuses the whole command.
+  ForecastSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-weather-forecast
+      Description: IMD city forecasts, district rainfall forecasts and warnings, and the station register, hourly from 05:55 to 23:55 IST
+      ScheduleExpression: cron(25 0-18 * * ? *)
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+          MaximumEventAgeInSeconds: 900
+        Input: !Sub |
+          {"Cluster": "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${ClusterName}",
+           "TaskDefinition": "${TaskDefinition}", "Count": 1, "LaunchType": "FARGATE", "PlatformVersion": "LATEST",
+           "NetworkConfiguration": {"AwsvpcConfiguration": {"Subnets": ["${SubnetId}"],
+             "SecurityGroups": ["${SecurityGroupId}"], "AssignPublicIp": "DISABLED"}},
+           "Overrides": {"ContainerOverrides": [{"Name": "sync", "Command": ["forecast", "stations", "rainfall", "warnings"]}]}}
+
+  # Lookup for the weather page: one station reading and one city forecast per place (lookup/nearby.py).
+  LookupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/dicra-weather-lookup
+      RetentionInDays: 90
+
+  LookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-current-files
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${ArchiveBucket.Arn}/current/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LookupLogGroup.Arn
+
+  LookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: dicra-weather-lookup
+      Description: Nearest IMD station reading and city forecast for the weather page
+      Runtime: python3.13
+      Architectures:
+        - arm64
+      Handler: nearby.handler
+      Code: ../lookup
+      MemorySize: 256
+      Timeout: 10
+      # Caps what a flood of lookups can cost; 10 at once is hundreds of answers a second.
+      ReservedConcurrentExecutions: 10
+      Role: !GetAtt LookupRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref LookupLogGroup
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref ArchiveBucket
+          DATA_PREFIX: current/
+
+  # IAM auth: only CloudFront, signing through the origin access control below, can call the URL.
+  LookupUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt LookupFunction.Arn
+      AuthType: AWS_IAM
+
+  LookupAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: dicra-weather-lookup
+        Description: CloudFront signs requests to the weather lookup function URL
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  LookupUrlFromProd:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LookupFunction
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ProdDistributionId}
+
+  LookupUrlFromPreprod:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LookupFunction
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${PreprodDistributionId}
+
+  # Function URLs created since late 2025 also need lambda:InvokeFunction for the caller.
+  LookupInvokeFromProd:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LookupFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ProdDistributionId}
+
+  LookupInvokeFromPreprod:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LookupFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${PreprodDistributionId}
+
+  LookupCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: dicra-weather-lookup
+        Comment: Lookup answers cached per rounded place for the function's max-age (2 minutes)
+        DefaultTTL: 120
+        MaxTTL: 900
+        MinTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: whitelist
+            QueryStrings:
+              - lat
+              - lon
+
+  LookupGuard:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: dicra-weather-lookup-guard
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Weather lookup answers only the weather page on the two sites
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        // The lookup answers only fetches made by the weather page on the production or pre-prod site.
+        // Browsers send the page address as Referer and Sec-Fetch-Site same-origin. A server can send both
+        // too, so this stops other sites, direct downloads and plain scripts, not a determined scraper.
+        var SITES = ['https://dicra.nabard.org/', 'https://weather.dicra-pre-prod.dev2prod.co/'];
+        function handler(event) {
+          var r = event.request;
+          var h = r.headers;
+          if (r.method !== 'GET' && r.method !== 'HEAD') {
+            return { statusCode: 405, statusDescription: 'Method Not Allowed', headers: { allow: { value: 'GET, HEAD' } } };
+          }
+          var from = h.referer ? h.referer.value : '';
+          var site = h['sec-fetch-site'] ? h['sec-fetch-site'].value : 'same-origin';
+          var ok = site === 'same-origin' && SITES.some(function (s) { return from.indexOf(s) === 0; });
+          return ok ? r : { statusCode: 403, statusDescription: 'Forbidden', headers: { 'cache-control': { value: 'no-store' } } };
+        }
+
+Outputs:
+  LookupUrl:
+    Value: !GetAtt LookupUrl.FunctionUrl
+  LookupAccessControlId:
+    Value: !GetAtt LookupAccessControl.Id
+  LookupCachePolicyId:
+    Value: !Ref LookupCachePolicy
+  LookupGuardArn:
+    Value: !GetAtt LookupGuard.FunctionARN
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  ArchiveBucketName:
+    Value: !Ref ArchiveBucket
+  TaskDefinitionArn:
+    Value: !Ref TaskDefinition
+  LogGroupName:
+    Value: !Ref LogGroup
